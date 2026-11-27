@@ -5,7 +5,7 @@ import re
 import psycopg
 from datetime import datetime
 from database import Banco
-from models import Usuario, Item
+from models import Usuario, Categoria
 
 
 # ───────────────────────── Autenticação ─────────────────────────
@@ -41,7 +41,7 @@ class AuthService:
         except psycopg.errors.UniqueViolation:
             self.db.rollback()
             raise ValueError("Já existe uma conta cadastrada com esse e-mail.")
-        return Usuario(novo_id, nome.strip(), email, bairro.strip(), 0)
+        return Usuario(novo_id, nome.strip(), email, bairro.strip(), 0, False)
 
     def login(self, email: str, senha: str) -> Usuario:
         with self.db.cursor() as cur:
@@ -53,7 +53,14 @@ class AuthService:
             row["senha_hash"], self._hash(senha, row["salt"])
         ):
             raise ValueError("E-mail ou senha incorretos.")
-        return Usuario(row["id"], row["nome"], row["email"], row["bairro"], row["pontos"])
+        return Usuario(
+            row["id"],
+            row["nome"],
+            row["email"],
+            row["bairro"],
+            row["pontos"],
+            bool(row.get("is_admin", False)),
+        )
 
 
 # ───────────────────────── Reciclagem (Regras de Negócio) ─────────────────────────
@@ -61,44 +68,111 @@ class ReciclagemService:
     def __init__(self, banco: Banco):
         self.db = banco.conn
 
-    def listar_itens(self) -> list[Item]:
+    def listar_categorias(self) -> list[Categoria]:
         with self.db.cursor() as cur:
-            cur.execute("SELECT * FROM itens ORDER BY id")
+            cur.execute("SELECT * FROM categorias ORDER BY id")
             rows = cur.fetchall()
-        return [Item(**r) for r in rows]
+        return [Categoria(**r) for r in rows]
 
-    def registrar(self, usuario: Usuario, item: Item, quantidade: int) -> int:
+    def registrar(self, usuario: Usuario, categoria: Categoria, quantidade: int) -> int:
         if quantidade < 1:
             raise ValueError("A quantidade deve ser pelo menos 1.")
-        pontos = item.pontos * quantidade
-        with self.db.cursor() as cur:
-            cur.execute(
-                "INSERT INTO registros (usuario_id, item_id, quantidade, pontos, data) "
-                "VALUES (%s, %s, %s, %s, %s)",
-                (usuario.id, item.id, quantidade, pontos,
-                 datetime.now().strftime("%d/%m/%Y %H:%M")),
-            )
-            cur.execute(
-                "UPDATE usuarios SET pontos = pontos + %s WHERE id = %s", (pontos, usuario.id)
-            )
-        self.db.commit()
+        pontos = categoria.pontos * quantidade
+        try:
+            with self.db.cursor() as cur:
+                cur.execute(
+                    "INSERT INTO registros (usuario_id, categoria_id, quantidade, pontos, data) "
+                    "VALUES (%s, %s, %s, %s, %s)",
+                    (
+                        usuario.id,
+                        categoria.id,
+                        quantidade,
+                        pontos,
+                        datetime.now().strftime("%d/%m/%Y %H:%M"),
+                    ),
+                )
+                cur.execute(
+                    "UPDATE usuarios SET pontos = pontos + %s WHERE id = %s",
+                    (pontos, usuario.id),
+                )
+            self.db.commit()
+        except Exception:
+            self.db.rollback()
+            raise
         usuario.pontos += pontos
         return pontos
 
     def historico(self, usuario: Usuario, limite: int = 10):
-        with self.db.cursor() as cur:
-            cur.execute(
-                "SELECT i.nome, r.quantidade, r.pontos, r.data FROM registros r "
-                "JOIN itens i ON i.id = r.item_id WHERE r.usuario_id = %s "
-                "ORDER BY r.id DESC LIMIT %s",
-                (usuario.id, limite),
-            )
-            return cur.fetchall()
+        try:
+            with self.db.cursor() as cur:
+                cur.execute(
+                    "SELECT c.nome AS categoria, r.quantidade, r.pontos, r.data "
+                    "FROM registros r "
+                    "JOIN categorias c ON c.id = r.categoria_id "
+                    "WHERE r.usuario_id = %s "
+                    "ORDER BY r.id DESC LIMIT %s",
+                    (usuario.id, int(limite)),
+                )
+                return cur.fetchall()
+        except Exception:
+            self.db.rollback()
+            raise
 
     def ranking_bairros(self):
         with self.db.cursor() as cur:
             cur.execute(
-                "SELECT bairro, SUM(pontos) AS total, COUNT(*) AS moradores "
-                "FROM usuarios GROUP BY bairro ORDER BY total DESC"
+                "SELECT INITCAP(TRIM(bairro)) AS bairro, "
+                "SUM(pontos) AS total, COUNT(*) AS moradores "
+                "FROM usuarios "
+                "GROUP BY INITCAP(TRIM(bairro)) "
+                "ORDER BY total DESC"
             )
             return cur.fetchall()
+
+    def adicionar_categoria(
+        self, usuario: Usuario, nome: str, lixeira: str, pontos: int, instrucao: str
+    ) -> Categoria:
+        if not usuario.is_admin:
+            raise PermissionError("Apenas administradores podem adicionar categorias.")
+        nome_limpo = nome.strip()
+        lixeira_limpa = lixeira.strip()
+        instrucao_limpa = instrucao.strip()
+        if not nome_limpo or not lixeira_limpa or not instrucao_limpa:
+            raise ValueError("Nome, lixeira e instrução são obrigatórios.")
+        if pontos < 1:
+            raise ValueError("A pontuação deve ser pelo menos 1.")
+
+        try:
+            with self.db.cursor() as cur:
+                cur.execute(
+                    """
+                    INSERT INTO categorias (nome, lixeira, pontos, instrucao)
+                    VALUES (%s, %s, %s, %s)
+                    RETURNING id, nome, lixeira, pontos, instrucao
+                    """,
+                    (nome_limpo, lixeira_limpa, pontos, instrucao_limpa),
+                )
+                row = cur.fetchone()
+            self.db.commit()
+        except psycopg.errors.UniqueViolation:
+            self.db.rollback()
+            raise ValueError("Já existe uma categoria com esse nome.")
+        return Categoria(**row)
+
+    def excluir_categoria(self, usuario: Usuario, categoria_id: int) -> None:
+        if not usuario.is_admin:
+            raise PermissionError("Apenas administradores podem excluir categorias.")
+        with self.db.cursor() as cur:
+            cur.execute(
+                "SELECT COUNT(*) AS total FROM registros WHERE categoria_id = %s",
+                (categoria_id,),
+            )
+            qtd_registros = cur.fetchone()["total"]
+            if qtd_registros > 0:
+                raise ValueError(
+                    "Não é possível excluir: existem descartes registrados nessa categoria."
+                )
+            cur.execute("DELETE FROM categorias WHERE id = %s", (categoria_id,))
+            if cur.rowcount == 0:
+                raise ValueError("Categoria não encontrada.")
+        self.db.commit()
